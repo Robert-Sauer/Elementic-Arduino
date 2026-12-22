@@ -44,6 +44,8 @@ void SetOutputsSafe() {
   for (uint16_t i = 0; i <= OutputChannels; ++i) {
     OutputValueActual[i] = 0;
     OutputValueMemory[i] = 0;
+    OutputSignalCountdown[i] = 0;
+    OutputSignalLastTickMs[i] = 0;
 #if ELEMENTIC_USE_MQTT
     MQTTUpdate[i] = false;
 #endif
@@ -53,9 +55,8 @@ void SetOutputsSafe() {
 
 void ClearRuntimeConfiguration() {
   SetOutputsSafe();
-  memset(OutputPin, 0, sizeof(OutputPin));
+  elementicResetPinAssignments();
   memset(OutputChannel, 0, sizeof(OutputChannel));
-  memset(OutputRelay, 0, sizeof(OutputRelay));
   memset(OutputType, 0, sizeof(OutputType));
   memset(OutputValueMemory, 0, sizeof(OutputValueMemory));
   memset(OutputValueActual, 0, sizeof(OutputValueActual));
@@ -66,7 +67,6 @@ void ClearRuntimeConfiguration() {
 #if ELEMENTIC_USE_MQTT
   memset(MQTT_Output, 0, sizeof(MQTT_Output));
 #endif
-  memset(SwitchPin, 0, sizeof(SwitchPin));
   memset(InOutMatrixCouter, 0, sizeof(InOutMatrixCouter));
   memset(InOutMatrix, 0, sizeof(InOutMatrix));
   memset(Input_Name, 0, sizeof(Input_Name));
@@ -142,7 +142,8 @@ uint8_t  OutputBlueValue[OutputChannels+1]        = {0};
 uint8_t  OutputRedMemory[OutputChannels+1]        = {0};
 uint8_t  OutputGreenMemory[OutputChannels+1]      = {0};
 uint8_t  OutputBlueMemory[OutputChannels+1]       = {0};
-int      OutputSignalCountdown[OutputChannels+1]  = {0};
+uint16_t OutputSignalCountdown[OutputChannels+1]  = {0};
+uint32_t OutputSignalLastTickMs[OutputChannels+1] = {0};
 int      blinkingTimer                          = 50; //value per 10 ms
 
 #if ELEMENTIC_USE_MQTT
@@ -336,6 +337,8 @@ void ElementicLoop(){
         OutputType[i]         = OutputType[i + 1];
         OutputValueMemory[i]  = OutputValueMemory[i + 1];
         OutputValueActual[i]  = OutputValueActual[i + 1];
+        OutputSignalCountdown[i] = OutputSignalCountdown[i + 1];
+        OutputSignalLastTickMs[i] = OutputSignalLastTickMs[i + 1];
         OutputMinValue[i]     = OutputMinValue[i + 1];
         OutputMaxValue[i]     = OutputMaxValue[i + 1];
         OutputDefaultValue[i] = OutputDefaultValue[i + 1];
@@ -355,12 +358,14 @@ void ElementicLoop(){
 #if ELEMENTIC_USE_MQTT
     MQTT_Output[OutputCounter][0] = '\0';
 #endif
-    OutputPin[OutputCounter] = 0;
+    OutputPin[OutputCounter] = ELEMENTIC_PIN_NONE;
     OutputChannel[OutputCounter] = 0;
-    OutputRelay[OutputCounter] = 0;
+    OutputRelay[OutputCounter] = ELEMENTIC_PIN_NONE;
     OutputType[OutputCounter] = 0;
     OutputValueMemory[OutputCounter] = 0;
     OutputValueActual[OutputCounter] = 0;
+    OutputSignalCountdown[OutputCounter] = 0;
+    OutputSignalLastTickMs[OutputCounter] = 0;
     OutputMinValue[OutputCounter] = 0;
     OutputMaxValue[OutputCounter] = 0;
     OutputDefaultValue[OutputCounter] = 0;
@@ -402,7 +407,7 @@ void ElementicLoop(){
 #if ELEMENTIC_USE_MQTT
     MQTT_Input[SwitchCounter][0]         = '\0';
 #endif
-    SwitchPin[SwitchCounter]             = 0;
+    SwitchPin[SwitchCounter]             = ELEMENTIC_PIN_NONE;
     SwitchPressedExternal[SwitchCounter] = 0;
     SwitchPressed[SwitchCounter]         = 0;
     SwitchDimDirection[SwitchCounter]    = 0;

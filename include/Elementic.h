@@ -82,9 +82,20 @@ extern const uint16_t ELEMENTIC_DEVICEID;   // generated main.cpp metadata block
   #define ELEMENTIC_WIRE_PROTOCOL_VERSION 1
 #endif
 
-#if ELEMENTIC_WIRE_PROTOCOL_VERSION != 1 && ELEMENTIC_WIRE_PROTOCOL_VERSION != 2
-  #error "ELEMENTIC_WIRE_PROTOCOL_VERSION must be 1 or 2"
+#if ELEMENTIC_WIRE_PROTOCOL_VERSION < 1 || ELEMENTIC_WIRE_PROTOCOL_VERSION > 3
+  #error "ELEMENTIC_WIRE_PROTOCOL_VERSION must be 1, 2 or 3"
 #endif
+#define ELEMENTIC_PIN_ASSIGNMENT_ABI 1
+#ifndef ELEMENTIC_PIN_ASSIGNMENT_VERSION
+#define ELEMENTIC_PIN_ASSIGNMENT_VERSION (ELEMENTIC_WIRE_PROTOCOL_VERSION == 3 ? 1 : 0)
+#endif
+#if ELEMENTIC_PIN_ASSIGNMENT_VERSION != 0 && ELEMENTIC_PIN_ASSIGNMENT_VERSION != 1
+#error "Unsupported pin assignment contract"
+#endif
+#if (ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1) != (ELEMENTIC_WIRE_PROTOCOL_VERSION == 3)
+#error "Explicit pin assignment requires wire V3; legacy projects must retain V1/V2"
+#endif
+#include "ElementicPinAssignment.h"
 
 #if ELEMENTIC_USE_MQTT
 extern Client& netClient;
@@ -264,7 +275,8 @@ extern uint8_t OutputStatus[OutputChannels+1];
 #if ELEMENTIC_USE_MQTT
 extern bool MQTTUpdate[OutputChannels+1];
 #endif
-extern int OutputSignalCountdown[OutputChannels+1];
+extern uint16_t OutputSignalCountdown[OutputChannels+1];
+extern uint32_t OutputSignalLastTickMs[OutputChannels+1];
 extern int blinkingTimer;
 extern bool OutputRelayUpdate;
 extern uint8_t OutputCounter;

@@ -2,6 +2,25 @@
 
 Elementic is an Arduino library for PlatformIO projects. It provides a shared runtime for Elementic devices with serial configuration, dynamic variables, inputs, outputs, MQTT communication, network setup, EEPROM storage, logging, and DMX output support.
 
+## Version 1.2.0: explicit assignment and GPIO0
+
+CR-0005 A2 implementation. Opt-in wire V3 distinguishes an unassigned
+role (pin 255) from GPIO0, using only the existing pin arrays; there is no
+additional pin-enabled boolean or validity bitmap. Each role remains optional.
+V1/V2 remain legacy zero-as-unassigned by default. See
+[1.2.0 setup, storage limits and test/release gates](docs/release-1.2.0.md).
+
+## Version 1.1.5: separately prepared A1 safety fix
+
+PWM and Signal channels with an unassigned pin (zero in current 1.x settings)
+no longer write physical pin zero. Logical values, timers, feedback and separately
+assigned relays continue working. This does not enable assigning GPIO0 or change
+EEPROM/wire formats. Existing flashed devices need a separately rebuilt/flashed
+image to receive the fix. The owner assigned A1 version 1.1.5 on 20 December 2026.
+It is isolated from A2 for release preparation and has not been tagged or published.
+See [1.1.5 release preparation](docs/release-1.1.5.md).
+See [A1 tests, size measurements and remaining gates](docs/CR-0005-A1-pin-safety.md).
+
 ## Supported Targets
 
 Library **1.1.4** adds an explicit V2 bootloader-entry
@@ -17,8 +36,10 @@ The current codebase compiles for these tested software environments:
 - RP2350, including Raspberry Pi Pico 2 and Pico 2 W
 - WIZnet W5100S-EVB-Pico over Ethernet
 
-An environment compile is not a hardware-support claim. Arduino Uno exceeds
-its flash/RAM limits. RP2040/RP2350 builds pass the compile matrix, but still
+An environment compile is not a hardware-support claim. Normal/default-capacity
+Arduino Uno builds exceed flash/RAM limits; the narrowly reduced A1 offline test
+fixture fitting does not certify general Uno support or runtime stack headroom.
+RP2040/RP2350 builds pass the compile matrix, but still
 need the physical checks recorded in the
 [Stage F hardware matrix](docs/CR-0004-stage-f-hardware-matrix.md).
 
