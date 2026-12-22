@@ -9,9 +9,9 @@
 
 void input(){
 for (uint8_t i=1; i <= SwitchCounter; i++){
-    // Pin 0 is the current Elementic 1.x sentinel for an unassigned input.
-    // Do not read it: on AVR boards it may also be the active Serial RX pin.
-    if (SwitchPin[i] == 0) continue;
+    // Skip unassigned roles. ABI1 can explicitly assign GPIO0 only when the
+    // target permits it; legacy AVR zero remains unassigned (Serial RX).
+    if (!elementicInputPinAssigned(i)) continue;
 
 #if ELEMENTIC_USE_MQTT
     char suffixBuf[32];

@@ -11,6 +11,7 @@ static const uint8_t COMMIT_MARKER = 0xA5U;
 
 struct SlotInfo {
   bool valid;
+  uint16_t schema;
   uint16_t offset;
   uint16_t slotSize;
   uint32_t generation;
@@ -57,7 +58,7 @@ uint16_t configurationRegionSize() {
 }
 
 uint16_t slotSize() {
-  return configurationRegionSize();
+  return ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1 ? static_cast<uint16_t>(configurationRegionSize() / 2U) : configurationRegionSize();
 }
 
 uint16_t legacySlotSize() {
@@ -87,11 +88,15 @@ bool readSlot(uint16_t offset, uint16_t size, SlotInfo& slot) {
   slot.slotSize = size;
   if (size < CONFIG_HEADER_SIZE + 1U) return false;
   if (EEPROM.read(offset) != 'E' || EEPROM.read(offset + 1U) != 'C' ||
-      EEPROM.read(offset + 2U) != 'F' || EEPROM.read(offset + 3U) != '2' ||
-      readU16(offset + 4U) != 2U || readU16(offset + 6U) != CONFIG_HEADER_SIZE ||
-      readU16(offset + 24U) != 1U) {
+      EEPROM.read(offset + 2U) != 'F' ||
+      !((EEPROM.read(offset + 3U) == '2' && readU16(offset + 4U) == 2U && readU16(offset + 24U) == 1U) ||
+        (ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1 && EEPROM.read(offset + 3U) == '3' && readU16(offset + 4U) == 3U && readU16(offset + 24U) == 2U)) ||
+      readU16(offset + 6U) != CONFIG_HEADER_SIZE) {
     return false;
   }
+  slot.schema = readU16(offset + 4U);
+  if (slot.schema == 3U && size > legacySlotSize()) size = legacySlotSize();
+  slot.slotSize = size;
   slot.generation = readU32(offset + 8U);
   slot.payloadLength = readU32(offset + 12U);
   slot.lineage = readU64(offset + 16U);
@@ -104,7 +109,9 @@ bool readSlot(uint16_t offset, uint16_t size, SlotInfo& slot) {
   return true;
 }
 
+bool selectionAmbiguous = false;
 bool selectSlot(SlotInfo& selected, SlotInfo* other = 0) {
+  selectionAmbiguous = false;
   SlotInfo single = {};
   SlotInfo legacyFirst = {};
   SlotInfo legacySecond = {};
@@ -125,6 +132,7 @@ bool selectSlot(SlotInfo& selected, SlotInfo* other = 0) {
     if (!candidates[i].valid) continue;
     if (newest.valid && candidates[i].offset == newest.offset) continue;
     if (newest.valid && candidates[i].generation == newest.generation) {
+      selectionAmbiguous = true;
       selected = SlotInfo();
       if (other) *other = SlotInfo();
       return false;
@@ -255,11 +263,21 @@ void emitConfiguration(RecordWriter& writer) {
   writer.record(3U, 40U, 0U, highWater, sizeof(highWater));
 }
 
+bool validStoredPin(uint16_t length, uint32_t at, uint16_t schema, ElementicPinRole role) {
+  if (schema == 3U) {
+    if (length != 2U) return false;
+    const uint16_t pin = readU16(at);
+    return pin == ELEMENTIC_PIN_NONE || elementicPinSupported(pin, role);
+  }
+  if (length != 2U || readU16(at) > 255U) return false;
+  return ELEMENTIC_PIN_ASSIGNMENT_VERSION == 0 || readU16(at) == 0U || elementicPinSupported(readU16(at), role);
+}
 bool validateRecord(uint8_t category, uint8_t field, uint16_t item,
-                    uint16_t length, uint32_t valueOffset) {
+                    uint16_t length, uint32_t valueOffset, uint16_t schema) {
   if (category == 0U) {
     if (item == 0U || item > OutputChannels) return false;
-    if (field == 0U || field == 2U || field == 10U) return length == 2U;
+    if (field == 0U || field == 2U) return validStoredPin(length, valueOffset, schema, field == 0U ? ELEMENTIC_PIN_OUTPUT : ELEMENTIC_PIN_RELAY);
+    if (field == 10U) return length == 2U;
     if (field == 1U || (field >= 3U && field <= 5U) || field == 8U) return length == 1U;
     if (field == 6U) return length <= ELEMENTIC_OUTPUT_NAME_MAX_BYTES;
     if (field == 7U) return length <= (ELEMENTIC_USE_MQTT ? ELEMENTIC_OUTPUT_TOPIC_MAX_BYTES : 127U);
@@ -267,7 +285,7 @@ bool validateRecord(uint8_t category, uint8_t field, uint16_t item,
   }
   if (category == 1U) {
     if (item == 0U || item > InputChannels) return false;
-    if (field == 0U) return length == 2U;
+    if (field == 0U) return validStoredPin(length, valueOffset, schema, ELEMENTIC_PIN_INPUT);
     if (field == 1U) {
       if ((length & 1U) != 0U || length > INOUT_MATRIX_COLS * 2U) return false;
       for (uint16_t i = 0; i < length; i += 2U) {
@@ -299,6 +317,8 @@ bool validatePayload(const SlotInfo& slot) {
   uint16_t previousItem = 0U;
   uint8_t previousField = 0U;
   bool first = true;
+  uint8_t roleFields = 0U;
+  bool highWater = false;
   while (position < end) {
     if (position + 6U > end) return false;
     const uint8_t category = EEPROM.read(position);
@@ -306,10 +326,21 @@ bool validatePayload(const SlotInfo& slot) {
     const uint16_t item = readU16(position + 2U);
     const uint16_t length = readU16(position + 4U);
     const uint32_t value = position + 6U;
-    if (value + length > end || !validateRecord(category, field, item, length, value)) return false;
+    if (value + length > end || !validateRecord(category, field, item, length, value, slot.schema)) return false;
     if (!first && (category < previousCategory ||
         (category == previousCategory && item < previousItem) ||
         (category == previousCategory && item == previousItem && field <= previousField))) return false;
+    if (slot.schema == 3U) {
+      const bool changed = !first && (category != previousCategory || item != previousItem);
+      if (changed) {
+        if (previousCategory == 0U && roleFields != 7U) return false;
+        if (previousCategory == 1U && roleFields != 1U) return false;
+        roleFields = 0U;
+      }
+      if (category == 0U && field <= 2U) roleFields |= static_cast<uint8_t>(1U << field);
+      if (category == 1U && field == 0U) roleFields |= 1U;
+      if (category == 3U && field == 40U) highWater = true;
+    }
     first = false;
     previousCategory = category;
     previousItem = item;
@@ -317,6 +348,8 @@ bool validatePayload(const SlotInfo& slot) {
     position = value + length;
     ++records;
   }
+  if (slot.schema == 3U && (!highWater || (previousCategory == 0U && roleFields != 7U) ||
+      (previousCategory == 1U && roleFields != 1U))) return false;
   return position == end && records == slot.recordCount;
 }
 
@@ -354,6 +387,10 @@ bool storedValueLengthMatches(VariableType type, uint16_t length) {
 }
 
 bool applyPayload(const SlotInfo& slot) {
+#if ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1
+  // A full saved snapshot replaces all pin bytes, including removed rows.
+  elementicResetPinAssignments();
+#endif
   uint32_t position = static_cast<uint32_t>(slot.offset) + CONFIG_HEADER_SIZE;
   const uint32_t end = position + slot.payloadLength;
   uint16_t maxOutput = 0U;
@@ -370,9 +407,21 @@ bool applyPayload(const SlotInfo& slot) {
     if (category == 0U) {
       maxOutput = max(maxOutput, item);
       switch (field) {
-        case 0: OutputPin[item] = static_cast<uint8_t>(readU16(value)); break;
+        case 0:
+#if ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1
+          elementicSetOutputPin(item, slot.schema == 2U && readU16(value) == 0U ? ELEMENTIC_PIN_NONE : readU16(value));
+#else
+          OutputPin[item] = static_cast<uint8_t>(readU16(value));
+#endif
+          break;
         case 1: OutputType[item] = EEPROM.read(value); break;
-        case 2: OutputRelay[item] = static_cast<uint8_t>(readU16(value)); break;
+        case 2:
+#if ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1
+          elementicSetRelayPin(item, slot.schema == 2U && readU16(value) == 0U ? ELEMENTIC_PIN_NONE : readU16(value));
+#else
+          OutputRelay[item] = static_cast<uint8_t>(readU16(value));
+#endif
+          break;
         case 3: OutputMinValue[item] = EEPROM.read(value); break;
         case 4: OutputMaxValue[item] = EEPROM.read(value); break;
         case 5: OutputDefaultValue[item] = EEPROM.read(value); break;
@@ -385,7 +434,13 @@ bool applyPayload(const SlotInfo& slot) {
       }
     } else if (category == 1U) {
       maxInput = max(maxInput, item);
-      if (field == 0U) SwitchPin[item] = static_cast<uint8_t>(readU16(value));
+      if (field == 0U) {
+#if ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1
+        elementicSetInputPin(item, slot.schema == 2U && readU16(value) == 0U ? ELEMENTIC_PIN_NONE : readU16(value));
+#else
+        SwitchPin[item] = static_cast<uint8_t>(readU16(value));
+#endif
+      }
       else if (field == 1U) {
         InOutMatrixCouter[item] = static_cast<uint8_t>(length / 2U);
         for (uint8_t i = 0; i < InOutMatrixCouter[item]; ++i) InOutMatrix[item][i] = static_cast<uint8_t>(readU16(value + i * 2U));
@@ -469,6 +524,13 @@ bool legacyImageValid() {
 }  // namespace
 
 bool elementicSaveConfiguration() {
+#if ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1 && !defined(__AVR__) && !defined(ESP32)
+  // Two logical slots in one erase sector are NOT power-loss independent.
+  // Initial durable rollout: byte-addressable AVR EEPROM and ESP32 NVS only.
+  // RP2040/ESP8266/STM32 retain compiled defaults/read access; no unsafe saves.
+  elementicStorageStatus = ELEMENTIC_STORAGE_UNAVAILABLE;
+  return false;
+#endif
   const uint16_t size = slotSize();
   if (size < CONFIG_HEADER_SIZE + 1U) {
     elementicStorageStatus = ELEMENTIC_STORAGE_UNAVAILABLE;
@@ -477,11 +539,26 @@ bool elementicSaveConfiguration() {
   SlotInfo active = {};
   SlotInfo inactive = {};
   const bool hasActive = selectSlot(active, &inactive);
+  if (selectionAmbiguous) return false;
   if (hasActive && active.generation == 0xFFFFFFFFUL) {
     elementicStorageStatus = ELEMENTIC_STORAGE_UNAVAILABLE;
     return false;
   }
-  const uint16_t offset = 0U;
+  uint16_t offset = 0U;
+#if ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1
+  // Never overwrite active data. Refuse ambiguous raw V1 migration and a full
+  // ECF2 image that overlaps both half-slots before touching EEPROM.
+  if (!hasActive && EEPROM.read(0) == 1U && EEPROM.read(1) == 1U) {
+    elementicStorageStatus = ELEMENTIC_STORAGE_MIGRATION_REQUIRED; return false;
+  }
+  if (hasActive) {
+    offset = active.offset == 0U ? size : 0U;
+    const uint32_t oldEnd = static_cast<uint32_t>(active.offset) + CONFIG_HEADER_SIZE + active.payloadLength + 1U;
+    if (!(static_cast<uint32_t>(offset) + size <= active.offset || offset >= oldEnd)) {
+      elementicStorageStatus = ELEMENTIC_STORAGE_MIGRATION_REQUIRED; return false;
+    }
+  }
+#endif
   const uint32_t generation = hasActive ? active.generation + 1U : 1U;
   const uint32_t payloadBegin = static_cast<uint32_t>(offset) + CONFIG_HEADER_SIZE;
   RecordWriter measure(false, payloadBegin, static_cast<uint32_t>(offset) + size - 1U);
@@ -491,28 +568,33 @@ bool elementicSaveConfiguration() {
     return false;
   }
   const uint32_t payloadLength = measure.position - payloadBegin;
-  // Invalidate the current single-slot commit before overwriting its contents.
-  // A failed/interrupted save may lose this configuration; restore it from
-  // the Website project when one is available.
+  // Invalidate only the target slot. A2 retains the active slot throughout.
+  // Legacy mode intentionally retains its original single-slot behavior.
   SlotInfo previousTarget = {};
   if (readSlot(offset, size, previousTarget)) {
     EEPROM.write(static_cast<uint32_t>(offset) + CONFIG_HEADER_SIZE + previousTarget.payloadLength, 0xFFU);
   }
   EEPROM.write(static_cast<uint32_t>(offset) + CONFIG_HEADER_SIZE + payloadLength, 0xFFU);
   EEPROM.write(offset, 'E'); EEPROM.write(offset + 1U, 'C');
-  EEPROM.write(offset + 2U, 'F'); EEPROM.write(offset + 3U, '2');
-  writeU16(offset + 4U, 2U);
+  EEPROM.write(offset + 2U, 'F'); EEPROM.write(offset + 3U, ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1 ? '3' : '2');
+  writeU16(offset + 4U, ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1 ? 3U : 2U);
   writeU16(offset + 6U, CONFIG_HEADER_SIZE);
   writeU32(offset + 8U, generation);
   writeU32(offset + 12U, payloadLength);
   writeU64(offset + 16U, ELEMENTIC_FIRMWARE_PROJECT_ID);
-  writeU16(offset + 24U, 1U);
+  writeU16(offset + 24U, ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1 ? 2U : 1U);
   writeU16(offset + 26U, measure.records);
   writeU32(offset + 28U, 0U);
   RecordWriter writer(true, payloadBegin, static_cast<uint32_t>(offset) + size - 1U);
   emitConfiguration(writer);
   if (!writer.ok || writer.records != measure.records || writer.position != measure.position) return false;
   writeU32(offset + 28U, crcEeprom(offset, payloadBegin, payloadLength));
+  // Validate CRC and payload before committing an A2 inactive slot.
+#if ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1
+  SlotInfo pending = {}; pending.offset = offset; pending.schema = 3U;
+  pending.payloadLength = payloadLength; pending.recordCount = measure.records;
+  if (readU32(offset + 28U) != crcEeprom(offset, payloadBegin, payloadLength) || !validatePayload(pending)) return false;
+#endif
   EEPROM.write(static_cast<uint32_t>(offset) + CONFIG_HEADER_SIZE + payloadLength, COMMIT_MARKER);
   #if defined(ESP8266) || defined(ESP32) || defined(ARDUINO_ARCH_RP2040)
     if (!EEPROM.commit()) return false;
@@ -550,6 +632,14 @@ bool elementicLoadConfiguration() {
       return false;
     }
     ReadAllDataFromEEPROM();
+#if ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1
+    for (uint16_t i = 1U; i <= OutputCounter; ++i) {
+      if (OutputPin[i] == 255U || OutputRelay[i] == 255U || !elementicSetOutputPin(i, OutputPin[i] == 0U ? ELEMENTIC_PIN_NONE : OutputPin[i]) ||
+          !elementicSetRelayPin(i, OutputRelay[i] == 0U ? ELEMENTIC_PIN_NONE : OutputRelay[i])) { elementicLoadFactoryDefaults(); return false; }
+    }
+    for (uint16_t i = 1U; i <= static_cast<uint16_t>(SwitchCounter); ++i)
+      if (SwitchPin[i] == 255U || !elementicSetInputPin(i, SwitchPin[i] == 0U ? ELEMENTIC_PIN_NONE : SwitchPin[i])) { elementicLoadFactoryDefaults(); return false; }
+#endif
     elementicApplySharedMac(false);
     elementicStorageStatus = ELEMENTIC_STORAGE_VALID_SAVED;
     return true;
@@ -563,6 +653,10 @@ bool elementicLoadConfiguration() {
 }
 
 bool elementicFactoryReset() {
+#if ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1
+  elementicLoadFactoryDefaults();
+  return elementicSaveConfiguration(); // commit defaults without destroying the active slot first
+#else
   const uint16_t size = configurationRegionSize();
   if (size < CONFIG_HEADER_SIZE + 1U) return false;
   EEPROM.write(CONFIG_HEADER_SIZE, 0xFFU);
@@ -575,6 +669,7 @@ bool elementicFactoryReset() {
   #endif
   elementicLoadFactoryDefaults();
   return elementicSaveConfiguration();
+#endif
 }
 
 bool elementicVisitSavedConfiguration(ElementicStoredRecordVisitor visitor,
@@ -600,7 +695,13 @@ bool elementicVisitSavedConfiguration(ElementicStoredRecordVisitor visitor,
     const uint16_t length = readU16(position + 4U);
     if (length > sizeof(value)) return false;
     for (uint16_t i = 0; i < length; ++i) value[i] = EEPROM.read(position + 6U + i);
-    if (!visitor(category, field, item, value, length, context)) return false;
+    uint16_t wireLength = length;
+#if ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1
+    if (selected.schema == 2U && ((category == 0U && (field == 0U || field == 2U)) || (category == 1U && field == 0U))) {
+      if (value[0] == 0U && value[1] == 0U) value[0] = ELEMENTIC_PIN_NONE;
+    }
+#endif
+    if (!visitor(category, field, item, value, wireLength, context)) return false;
     position += 6U + length;
   }
   return position == end;

@@ -108,7 +108,7 @@ bool sendV2Frame(uint8_t kind, uint16_t sequence, const uint8_t* payload,
     uint8_t frame[256];
     size_t frameLength = 0U;
     const elementic::V2CodecResult result = elementic::encodeV2Frame(
-        kind, sequence, payload, payloadLength, frame, sizeof(frame), &frameLength);
+        kind, sequence, payload, payloadLength, frame, sizeof(frame), &frameLength, ELEMENTIC_WIRE_PROTOCOL_VERSION);
     if (result != elementic::V2_CODEC_OK) return false;
     return writeSerialFrame(frame, frameLength);
 }
@@ -171,7 +171,11 @@ void sendV2Info(uint16_t sequence) {
     sendBytes(static_cast<uint8_t>(ETHERNET), value, 2U);
     putU16Le(value, elementicMqttConnected() ? 1U : 0U);
     sendBytes(static_cast<uint8_t>(MQTT), value, 2U);
-    value[0] = 2U; sendBytes(0x20U, value, 1U);
+    value[0] = ELEMENTIC_WIRE_PROTOCOL_VERSION; sendBytes(0x20U, value, 1U);
+#if ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1
+    value[0] = 1U; sendBytes(0x34U, value, 1U);
+    value[0] = elementicGpioZeroRoles(); sendBytes(0x35U, value, 1U);
+#endif
     sendText(0x21U, ELEMENTIC_LIBRARY_VERSION, 31U);
     sendText(0x22U, ELEMENTIC_APP_VERSION, 31U);
     putU64Le(value, ELEMENTIC_FIRMWARE_PROJECT_ID); sendBytes(0x23U, value, 8U);
@@ -180,7 +184,7 @@ void sendV2Info(uint16_t sequence) {
     sendText(0x26U, ELEMENTIC_MCU_FAMILY, 16U);
     if (ELEMENTIC_BUILD_ULID[0] != '\0') sendText(0x27U, ELEMENTIC_BUILD_ULID, 26U);
     putU32Le(value, ELEMENTIC_PROJECT_REVISION); sendBytes(0x28U, value, 4U);
-    putU16Le(value, ELEMENTIC_CONFIG_SCHEMA); sendBytes(0x2AU, value, 2U);
+    putU16Le(value, ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1 ? 2U : ELEMENTIC_CONFIG_SCHEMA); sendBytes(0x2AU, value, 2U);
     putU16Le(value, ELEMENTIC_STORAGE_SCHEMA); sendBytes(0x2BU, value, 2U);
     putU16Le(value, OutputChannels);
     putU16Le(value + 2U, InputChannels);
@@ -355,6 +359,15 @@ struct V2Write {
     const uint8_t* value;
 };
 
+bool validPinWrite(const V2Write& write, ElementicPinRole role) {
+#if ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1
+    if (write.length != 2U) return false;
+    const uint16_t pin = getU16Le(write.value);
+    return pin == ELEMENTIC_PIN_NONE || elementicPinSupported(pin, role);
+#else
+    return write.length == 2U && getU16Le(write.value) <= 255U;
+#endif
+}
 bool parseV2Write(const elementic::V2FrameView& frame, V2Write& write) {
     if (frame.payloadLength < 6U) return false;
     write.category = frame.payload[0];
@@ -365,7 +378,8 @@ bool parseV2Write(const elementic::V2FrameView& frame, V2Write& write) {
     if (write.length != frame.payloadLength - 6U) return false;
     if (write.category == 0U) {
         if (write.item == 0U || write.item > OutputChannels) return false;
-        if (write.field == 0U || write.field == 2U || write.field == 10U) return write.length == 2U && getU16Le(write.value) <= 255U;
+        if (write.field == 0U || write.field == 2U) return validPinWrite(write, write.field == 0U ? ELEMENTIC_PIN_OUTPUT : ELEMENTIC_PIN_RELAY);
+        if (write.field == 10U) return write.length == 2U && getU16Le(write.value) <= 255U;
         if (write.field == 1U) return write.length == 1U && write.value[0] >= 1U && write.value[0] <= 7U && (ELEMENTIC_USE_MQTT || (write.value[0] != 5U && write.value[0] != 6U));
         if (write.field >= 3U && write.field <= 5U) return write.length == 1U;
         if (write.field == 6U) return write.length <= ELEMENTIC_OUTPUT_NAME_MAX_BYTES && validUtf8NoNul(write.value, write.length);
@@ -375,7 +389,7 @@ bool parseV2Write(const elementic::V2FrameView& frame, V2Write& write) {
     }
     if (write.category == 1U) {
         if (write.item == 0U || write.item > InputChannels) return false;
-        if (write.field == 0U) return write.length == 2U && getU16Le(write.value) <= 255U;
+        if (write.field == 0U) return validPinWrite(write, ELEMENTIC_PIN_INPUT);
         if (write.field == 1U) {
             if ((write.length & 1U) != 0U || write.length > INOUT_MATRIX_COLS * 2U) return false;
             for (uint16_t i = 0U; i < write.length; i += 2U) {
@@ -417,9 +431,22 @@ uint8_t applyV2Write(const V2Write& write) {
             OutputCounter = static_cast<uint8_t>(write.item);
         }
         switch (write.field) {
-            case 0: OutputPin[write.item] = static_cast<uint8_t>(getU16Le(write.value)); break;
+            case 0:
+#if ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1
+                if (!elementicSetOutputPin(write.item, getU16Le(write.value))) return 1U;
+                setrelays();
+#else
+                OutputPin[write.item] = static_cast<uint8_t>(getU16Le(write.value));
+#endif
+                break;
             case 1: OutputType[write.item] = write.value[0]; break;
-            case 2: OutputRelay[write.item] = static_cast<uint8_t>(getU16Le(write.value)); setrelays(); break;
+            case 2:
+#if ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1
+                if (!elementicSetRelayPin(write.item, getU16Le(write.value))) return 1U;
+#else
+                OutputRelay[write.item] = static_cast<uint8_t>(getU16Le(write.value));
+#endif
+                setrelays(); break;
             case 3: OutputMinValue[write.item] = write.value[0]; break;
             case 4: OutputMaxValue[write.item] = write.value[0]; break;
             case 5: OutputDefaultValue[write.item] = write.value[0]; break;
@@ -435,7 +462,14 @@ uint8_t applyV2Write(const V2Write& write) {
             if (write.field != 3U) return 1U;
             SwitchCounter = write.item;
         }
-        if (write.field == 0U) SwitchPin[write.item] = static_cast<uint8_t>(getU16Le(write.value));
+        if (write.field == 0U) {
+#if ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1
+            if (!elementicSetInputPin(write.item, getU16Le(write.value))) return 1U;
+#else
+            SwitchPin[write.item] = static_cast<uint8_t>(getU16Le(write.value));
+#endif
+            setrelays();
+        }
         else if (write.field == 1U) {
             InOutMatrixCouter[write.item] = static_cast<uint8_t>(write.length / 2U);
             for (uint8_t i = 0; i < InOutMatrixCouter[write.item]; ++i) InOutMatrix[write.item][i] = static_cast<uint8_t>(getU16Le(write.value + i * 2U));
@@ -513,7 +547,7 @@ void processV2Frame(const uint8_t* frame, size_t frameLength) {
     uint8_t body[elementic::V2_MAX_BODY];
     elementic::V2FrameView decoded = {};
     if (elementic::decodeV2Frame(frame, frameLength, body, sizeof(body), &decoded) != elementic::V2_CODEC_OK ||
-        decoded.sequence == 0U) return;
+        decoded.sequence == 0U || decoded.version != ELEMENTIC_WIRE_PROTOCOL_VERSION) return;
     if (decoded.kind == 0x01U && decoded.payloadLength == 0U) {
         sendV2Info(decoded.sequence);
     } else if (decoded.kind == 0x03U && decoded.payloadLength == 1U) {
@@ -663,7 +697,7 @@ void sendSerialLog(LogLevel level, const char* text) {
     if (text == 0) return;
     const uint16_t length = boundedTextLength(text, 49U);
 
-    #if ELEMENTIC_WIRE_PROTOCOL_VERSION == 2
+    #if ELEMENTIC_WIRE_PROTOCOL_VERSION >= 2
       // Protocol V2
       // Runtime diagnostics are unsolicited v2 EVENTs. Sequence zero is
       // reserved for events; the category-4 field retains the LOG/CAU/WAR
@@ -689,7 +723,7 @@ void sendSerialLog(LogLevel level, const __FlashStringHelper* text) {
     if (text == 0) return;
     const uint16_t length = boundedFlashTextLength(text, 49U);
 
-    #if ELEMENTIC_WIRE_PROTOCOL_VERSION == 2
+    #if ELEMENTIC_WIRE_PROTOCOL_VERSION >= 2
       sendV2TlvFlash(0x13U, 0U, 4U, static_cast<uint8_t>(level), 0U,
                      text, length);
     #else
@@ -1126,6 +1160,20 @@ void clearIncomingData() {
     Serial.flush();
 }
 
+void consumeIncomingData(int consumed) {
+    // A USB-UART read may contain several commands or a partial next frame.
+    // Retain that suffix for the next serialloop() call.
+    if (consumed <= 0) return;
+    if (consumed >= data_index) {
+        clearIncomingData();
+        return;
+    }
+    const int remaining = data_index - consumed;
+    memmove(incomingdata, incomingdata + consumed, remaining);
+    memset(incomingdata + remaining, 0, consumed);
+    data_index = remaining;
+}
+
 void ReadAllDataFromEEPROM() {
     int EP = 0; // EEPROM pointer
     byte type, type01, type02, id, length, version;
@@ -1429,7 +1477,7 @@ void ReadAllDataFromEEPROM() {
 // =============================================================================
 
 void SendOutputValueSerial(byte id, byte value) {
-    #if ELEMENTIC_WIRE_PROTOCOL_VERSION == 2
+    #if ELEMENTIC_WIRE_PROTOCOL_VERSION >= 2
       // Protocol V2
       sendV2Tlv(0x13U, 0U, 0U, 8U, id, &value, 1U);
       return;
@@ -1448,7 +1496,7 @@ void SendOutputValueSerial(byte id, byte value) {
 }
 
 void SendSystem(SystemType systemTypeVal, int value) {
-    #if ELEMENTIC_WIRE_PROTOCOL_VERSION == 2
+    #if ELEMENTIC_WIRE_PROTOCOL_VERSION >= 2
       // Protocol V2
       // V2 reports the full 64-bit firmware Project ID through INFO field 0x23.
       // Never emit the historical truncated field 18 in runtime events.
@@ -1496,7 +1544,7 @@ void SendStatus(byte type1, byte protocolId, byte statusValue) {
             return;
     }
 
-    #if ELEMENTIC_WIRE_PROTOCOL_VERSION == 2
+    #if ELEMENTIC_WIRE_PROTOCOL_VERSION >= 2
       // Protocol V2
       sendV2Tlv(0x13U, 0U, protocolType01, protocolType02, protocolId,
                 &statusValue, 1U);
@@ -1546,9 +1594,15 @@ void serialloop() {
             incomingdata[i + 4] == '1') {
             sendProtocolAnnouncement();
             #if ELEMENTIC_WIRE_PROTOCOL_VERSION == 1
+              // Let a USB-UART bridge deliver the compact announcement as a
+              // short packet before the larger legacy snapshot starts. Without
+              // an idle interval it can be merged into that burst and lost with
+              // its first USB packets when the host changes read requests.
+              Serial.flush();
+              delay(20U);
               SendAllData(false, true, false); // transitional numeric-v1 sync
             #endif
-            clearIncomingData();
+            consumeIncomingData(i + 5);
             return;
         }
     }
@@ -1575,23 +1629,23 @@ void serialloop() {
 
     // Protocol V2: binary framed message inside the shared outer envelope.
     if (completeFrameLength >= 8U && incomingdata[startPos + 3] == '1' &&
-        incomingdata[startPos + 4] == elementic::WIRE_V2) {
-        #if ELEMENTIC_WIRE_PROTOCOL_VERSION == 2
+        incomingdata[startPos + 4] == ELEMENTIC_WIRE_PROTOCOL_VERSION) {
+        #if ELEMENTIC_WIRE_PROTOCOL_VERSION >= 2
           processV2Frame(incomingdata + startPos, completeFrameLength);
         #endif
-        clearIncomingData();
+        consumeIncomingData(endPos + 3);
         return;
     }
 
     #if ELEMENTIC_WIRE_PROTOCOL_VERSION != 1
-      clearIncomingData();
+      consumeIncomingData(endPos + 3);
       return;
     #endif
 
     // Protocol V1 (legacy): validate and parse S02 records.
     if (!validateV1Command(incomingdata + startPos, completeFrameLength)) {
         ELEMENTIC_LOG(LOG_CAUTION, "Rejected malformed serial command");
-        clearIncomingData();
+        consumeIncomingData(endPos + 3);
         return;
     }
 
@@ -1928,6 +1982,6 @@ void serialloop() {
         }
         //****************************************
     }
-    clearIncomingData();
+    consumeIncomingData(endPos + 3);
 
 }

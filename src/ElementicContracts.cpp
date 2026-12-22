@@ -150,7 +150,8 @@ uint32_t crc32(const uint8_t* data, size_t length) {
 V2CodecResult encodeV2Frame(uint8_t kind, uint16_t sequence,
                             const uint8_t* payload, uint16_t payloadLength,
                             uint8_t* output, size_t outputCapacity,
-                            size_t* outputLength) {
+                            size_t* outputLength, uint8_t version) {
+    if (version != 2U && version != 3U) return V2_CODEC_BAD_PREFIX;
     if (output == 0 || outputLength == 0 ||
         (payload == 0 && payloadLength != 0U)) {
         return V2_CODEC_INVALID_ARGUMENT;
@@ -166,13 +167,13 @@ V2CodecResult encodeV2Frame(uint8_t kind, uint16_t sequence,
     if (payloadLength != 0U) memcpy(body + 6, payload, payloadLength);
 
     uint32_t state = 0xFFFFFFFFUL;
-    const uint8_t prefixForCrc[2] = {0x31U, WIRE_V2};
+    const uint8_t prefixForCrc[2] = {0x31U, version};
     state = crc32Update(state, prefixForCrc, sizeof(prefixForCrc));
     state = crc32Update(state, body, static_cast<size_t>(6U + payloadLength));
     putU32(body + 6U + payloadLength, state ^ 0xFFFFFFFFUL);
     const size_t bodyLength = static_cast<size_t>(10U + payloadLength);
 
-    const uint8_t prefix[5] = {'S', '0', '1', '1', WIRE_V2};
+    const uint8_t prefix[5] = {'S', '0', '1', '1', version};
     if (outputCapacity < sizeof(prefix) + 3U) return V2_CODEC_TOO_LARGE;
     memcpy(output, prefix, sizeof(prefix));
     size_t position = sizeof(prefix);
@@ -200,7 +201,7 @@ V2CodecResult decodeV2Frame(const uint8_t* frame, size_t frameLength,
         return V2_CODEC_INVALID_ARGUMENT;
     }
     if (frameLength < 18U) return V2_CODEC_TRUNCATED;
-    if (memcmp(frame, "S011", 4U) != 0 || frame[4] != WIRE_V2 ||
+    if (memcmp(frame, "S011", 4U) != 0 || (frame[4] != WIRE_V2 && frame[4] != 3U) ||
         memcmp(frame + frameLength - 3U, "E01", 3U) != 0) {
         return V2_CODEC_BAD_PREFIX;
     }
@@ -229,7 +230,7 @@ V2CodecResult decodeV2Frame(const uint8_t* frame, size_t frameLength,
     }
 
     uint32_t state = 0xFFFFFFFFUL;
-    const uint8_t prefixForCrc[2] = {0x31U, WIRE_V2};
+    const uint8_t prefixForCrc[2] = {0x31U, frame[4]};
     state = crc32Update(state, prefixForCrc, sizeof(prefixForCrc));
     state = crc32Update(state, decodedBody, static_cast<size_t>(6U + payloadLength));
     const uint32_t expected = state ^ 0xFFFFFFFFUL;
@@ -237,6 +238,7 @@ V2CodecResult decodeV2Frame(const uint8_t* frame, size_t frameLength,
         return V2_CODEC_BAD_CRC;
     }
 
+    view->version = frame[4];
     view->kind = decodedBody[0];
     view->flags = decodedBody[1];
     view->sequence = getU16(decodedBody + 2U);

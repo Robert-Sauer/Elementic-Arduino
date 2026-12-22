@@ -8,11 +8,11 @@
 #include "Elementic.h"
 void OutputRelayUpdateFunction(){
     for (uint8_t i = 1; i <= OutputCounter; i++){ // 2020-02-02 - <= veranderd in <
-        if (OutputRelay[i]>0){
+        if (elementicRelayPinAssigned(i)){
             bool relaytemp = false;
             for (uint8_t j = 1; j <= OutputCounter; j++){
                 if (OutputType[j]>0&&OutputType[j]<5){ // 5 is voor alleen interne types
-                    if(OutputValueMemory[j]+OutputValueActual[j]>0&&OutputRelay[j]==OutputRelay[i]){ //OutputRedMemory[j]+OutputGreenMemory[j]+OutputBlueMemory[j]+
+                    if(elementicRelayPinAssigned(j)&&OutputValueMemory[j]+OutputValueActual[j]>0&&OutputRelay[j]==OutputRelay[i]){ //OutputRedMemory[j]+OutputGreenMemory[j]+OutputBlueMemory[j]+
                         relaytemp = true;
                         }
                     }
@@ -138,17 +138,18 @@ void output(){
                         }
                 break;
                 case 2: //Lamp PWM
+                    // Keep logical dimming active even when the physical role is unassigned.
                     // OutputRelayUpdateFunction();
                     if(OutputValueActual[i]>OutputValueMemory[i])
                         {
                         OutputValueMemory[i]++;
-                        analogWrite(OutputPin[i], OutputValueMemory[i]);
+                        if (elementicOutputPinAssigned(i)) analogWrite(OutputPin[i], OutputValueMemory[i]);
                         }
 
                     if(OutputValueActual[i]<OutputValueMemory[i])
                         {
                         OutputValueMemory[i]--;
-                        analogWrite(OutputPin[i], OutputValueMemory[i]);
+                        if (elementicOutputPinAssigned(i)) analogWrite(OutputPin[i], OutputValueMemory[i]);
                         }
                     // strcpy_P(suffixBuf, dimvalue_status);
                     // snprintf(msgmqtt, sizeof(msgmqtt), "%s%s", MQTT_Output[i], suffixBuf); //29-03-2020 verplaatst naar input/mqqt callback 08-12-2025 terug verplaatst
@@ -253,12 +254,11 @@ void output(){
             OutputRelayUpdate = true;
             switch (OutputType[i]){
                 case 7: //Signal
+                    // Guard only physical writes, not the timer or completion feedback.
                     // OutputRelayUpdateFunction();
                     if(OutputValueActual[i]!=OutputValueMemory[i]){
                         //digitalWrite(OutputRelay[Relay[i]], HIGH); // 11-02-2020 Moet dit niet andersom zijn? of weg?
                         OutputValueMemory[i]=OutputValueActual[i];
-                        // uint16_t signalTimeMs = (((uint16_t)OutputMaxValue[i] << 8) | (uint16_t)OutputMinValue[i]);
-                        // OutputSignalCountdown[i] = signalTimeMs / 10;
                         OutputSignalCountdown[i] = (((uint16_t)OutputMaxValue[i] << 8) | (uint16_t)OutputMinValue[i]);
 
                         SendOutputValueMQTT(i);
@@ -266,30 +266,36 @@ void output(){
                         ELEMENTIC_SNPRINTF(msgmqtt2, sizeof(msgmqtt2), "Set timer to: %lu ms.", (unsigned long)OutputSignalCountdown[i] * 10UL);
 #endif
                         logging(LOG_INFO,msgmqtt2);
+                        OutputSignalLastTickMs[i] = static_cast<uint32_t>(millis());
+                        } else if (OutputSignalCountdown[i] > 0) {
+                            // Count real elapsed ticks, not overdue scheduler callbacks.
+                            const uint32_t ticks = (static_cast<uint32_t>(millis()) - OutputSignalLastTickMs[i]) / 10U;
+                            OutputSignalCountdown[i] = ticks >= OutputSignalCountdown[i]
+                                ? 0U : OutputSignalCountdown[i] - static_cast<uint16_t>(ticks);
+                            OutputSignalLastTickMs[i] += ticks * 10U;
                         }
                     if (OutputSignalCountdown[i]>0){
                         if (OutputDefaultValue[i] & 0x02) {// bit 1(blinking) is TRUE
                             bool normallyOn = (OutputDefaultValue[i] & 0x01) != 0;
                             bool phaseOn = (OutputSignalCountdown[i] % blinkingTimer) < (blinkingTimer / 2);
-                            digitalWrite(OutputPin[i], phaseOn ^ normallyOn ? HIGH : LOW);
+                            if (elementicOutputPinAssigned(i)) digitalWrite(OutputPin[i], phaseOn ^ normallyOn ? HIGH : LOW);
                         }
                         if (!(OutputDefaultValue[i] & 0x02)) { // blinking FALSE
                             if (OutputDefaultValue[i] & 0x01) {      // normallyOn = 1
-                                digitalWrite(OutputPin[i], LOW);
+                                if (elementicOutputPinAssigned(i)) digitalWrite(OutputPin[i], LOW);
                             }
 
                             if (!(OutputDefaultValue[i] & 0x01)) {   // normallyOn = 0
-                                digitalWrite(OutputPin[i], HIGH);
+                                if (elementicOutputPinAssigned(i)) digitalWrite(OutputPin[i], HIGH);
                             }
                         }
-                        OutputSignalCountdown[i]--;
                     }
                     if (OutputSignalCountdown[i] == 0) {
                         if (OutputDefaultValue[i] & 0x01) { // NormallyOn = 1
-                            digitalWrite(OutputPin[i], HIGH);
+                            if (elementicOutputPinAssigned(i)) digitalWrite(OutputPin[i], HIGH);
                             ELEMENTIC_LOG(LOG_INFO, "Set output to high");
                         } else { // NormallyOn = 0
-                            digitalWrite(OutputPin[i], LOW);
+                            if (elementicOutputPinAssigned(i)) digitalWrite(OutputPin[i], LOW);
                             ELEMENTIC_LOG(LOG_INFO, "Set output to low");
                         }
 
@@ -312,7 +318,12 @@ void output(){
 void setrelays(){
     for (uint8_t i = 1; i <= OutputCounter; i++)
     {
-        if (OutputRelay[i] == 0) continue;
+#if ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1
+        // Signal needs GPIO output mode. PWM's analogWrite owns its driver;
+        // pinMode would detach active ESP32 LEDC during unrelated role edits.
+        if (elementicOutputPinAssigned(i) && OutputType[i] == 7U) pinMode(OutputPin[i], OUTPUT);
+#endif
+        if (!elementicRelayPinAssigned(i)) continue;
         #if defined(ESP32) || defined(ESP8266)
         OutputRelay[i];
         #endif
@@ -320,10 +331,14 @@ void setrelays(){
     }
     for (uint8_t i = 1; i <= SwitchCounter; i++)
     {
-        if (SwitchPin[i] == 0) continue;
+        if (!elementicInputPinAssigned(i)) continue;
         #if defined(ESP32) || defined(ESP8266)
         SwitchPin[i];
         #endif
         pinMode(SwitchPin[i], INPUT);
     }
+#if ELEMENTIC_PIN_ASSIGNMENT_VERSION == 1
+    // Apply newly assigned relays even when every channel is already stable.
+    OutputRelayUpdateFunction();
+#endif
 }

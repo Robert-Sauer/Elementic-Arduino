@@ -37,6 +37,7 @@ enum V2CodecResult : uint8_t {
 };
 
 struct V2FrameView {
+    uint8_t version;
     uint8_t kind;
     uint8_t flags;
     uint16_t sequence;
@@ -47,7 +48,7 @@ struct V2FrameView {
 V2CodecResult encodeV2Frame(uint8_t kind, uint16_t sequence,
                             const uint8_t* payload, uint16_t payloadLength,
                             uint8_t* output, size_t outputCapacity,
-                            size_t* outputLength);
+                            size_t* outputLength, uint8_t version = WIRE_V2);
 
 V2CodecResult decodeV2Frame(const uint8_t* frame, size_t frameLength,
                             uint8_t* decodedBody, size_t decodedCapacity,

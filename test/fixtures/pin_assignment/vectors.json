@@ -1,0 +1,68 @@
+{
+  "contract": "elementic-pin-assignment-1",
+  "wire_version": 3,
+  "configuration_schema": 2,
+  "storage_schema": 3,
+  "pin_records": [
+    {
+      "id": "unassigned",
+      "hex": "ff00",
+      "valid": true,
+      "pin": null
+    },
+    {
+      "id": "gpio0",
+      "hex": "0000",
+      "valid": true,
+      "pin": 0
+    },
+    {
+      "id": "pin7",
+      "hex": "0700",
+      "valid": true,
+      "pin": 7
+    },
+    {
+      "id": "maximum-runtime",
+      "hex": "fe00",
+      "valid": true,
+      "pin": 254
+    },
+    {
+      "id": "would-truncate-256",
+      "hex": "0001",
+      "valid": false
+    },
+    {
+      "id": "removed-validity-width",
+      "hex": "010000",
+      "valid": false
+    },
+    {
+      "id": "short-record",
+      "hex": "ff",
+      "valid": false
+    },
+    {
+      "id": "negative-u16",
+      "hex": "ffff",
+      "valid": false
+    }
+  ],
+  "wire_frames": [
+    {
+      "version": 2,
+      "kind": 16,
+      "sequence": 4660,
+      "payload_hex": "0000010002000000",
+      "frame_hex": "533031310210003412080000000100020000007139c8ee453031"
+    },
+    {
+      "version": 3,
+      "kind": 16,
+      "sequence": 4660,
+      "payload_hex": "0000010002000000",
+      "frame_hex": "5330313103100034120800000001000200000099e23357453031"
+    }
+  ]
+}
